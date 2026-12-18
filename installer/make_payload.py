@@ -149,6 +149,8 @@ def main():
     # firmware with its licence text, from local/wifi/ (not committed; checked as scripts/local_setup.py lists it),
     # shared by both slots like the settings
     wifi = args.built.resolve() / 'programs' / 'nbt_wifi' if args.built else None
+    if wifi is not None and not wifi.is_file():
+        wifi = None
     if wifi and wifi.is_file():
         sys.path.insert(0, str(REPO / 'scripts'))
         import local_setup

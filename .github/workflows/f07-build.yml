@@ -1,0 +1,131 @@
+name: F07 USB Build
+on:
+  push:
+    branches:
+      - f07/test89-usb
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: f07-usb-${{ github.ref }}
+  cancel-in-progress: true
+
+env:
+  BASE_COMMIT: 27e20329fc8a6df6715825f22ce5800f06d94bf4
+  RELEASE48_URL: https://github.com/valinet/nbt-aacp/releases/download/v2026.12.14.48-be19f03d/NBT-AndroidAuto-Installer-2026.12.14.48-be19f03d-python.zip
+
+jobs:
+  repack-test89:
+    # The pinned upstream binary is not a fresh QNX build. Only packer/docs/CI edits allowed.
+    if: github.ref == 'refs/heads/f07/test89-usb' && vars.F07_ENABLE_NATIVE_BUILD != 'true'
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+      - uses: actions/setup-python@v6
+        with:
+          python-version: '3.12'
+      - name: Reject stale native sources
+        run: |
+          python - <<'PY'
+          import os, subprocess
+          base = os.environ['BASE_COMMIT']
+          subprocess.run(['git', 'merge-base', '--is-ancestor', base, 'HEAD'], check=True)
+          paths = subprocess.check_output(['git', 'diff', '--name-only', base, 'HEAD'], text=True).splitlines()
+          changed = [p for p in paths if p != '.gitignore' and not p.startswith(('installer/', 'docs/', '.github/workflows/'))]
+          if changed:
+              raise SystemExit('Native source differs from #89. Enable actual QNX build; refusing to use stale binaries: ' + ', '.join(changed))
+          PY
+      - name: Download pinned public inputs
+        env:
+          CUSTOM_INPUT_URL: ${{ secrets.F07_BUILD89_URL }}
+        run: |
+          mkdir -p "$RUNNER_TEMP/f07"
+          url="${CUSTOM_INPUT_URL:-https://github.com/$GITHUB_REPOSITORY/releases/download/f07-test89-inputs/nbt-android-auto-89-27e20329.zip}"
+          curl -fsSL --retry 3 -o "$RUNNER_TEMP/f07/build89.zip" "$url" || {
+            echo "::error::Missing #89 input. Attach original public artifact to the f07-test89-inputs pre-release, or configure F07_BUILD89_URL."
+            exit 1
+          }
+          curl -fsSL --retry 3 -o "$RUNNER_TEMP/f07/release48.zip" "$RELEASE48_URL"
+      - name: Package and validate (pinned #89 USB)
+        run: |
+          python installer/package_f07_usb.py --artifact-zip "$RUNNER_TEMP/f07/build89.zip" --release-zip "$RUNNER_TEMP/f07/release48.zip"
+      - name: Upload USB Python installer
+        uses: actions/upload-artifact@v6
+        with:
+          name: F07-Test89-USB-${{ github.run_number }}
+          path: dist-f07/
+          if-no-files-found: error
+          retention-days: 30
+
+  native-qnx:
+    if: github.ref == 'refs/heads/f07/test89-usb' && vars.F07_ENABLE_NATIVE_BUILD == 'true'
+    runs-on: windows-latest
+    timeout-minutes: 90
+    defaults:
+      run:
+        shell: bash
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+      - uses: actions/setup-python@v6
+        with:
+          python-version: '3.12'
+      - name: Load licensed local build SDK
+        env:
+          VM_ARCHIVE_URL: ${{ secrets.VM_ARCHIVE_URL }}
+          RES_7Z_PASSWORD: ${{ secrets.RES_7Z_PASSWORD }}
+          QNX_ARCHIVE_SHA256: ${{ vars.F07_QNX_ARCHIVE_SHA256 }}
+        run: |
+          if [ -z "$VM_ARCHIVE_URL" ] || [ -z "$RES_7Z_PASSWORD" ] || [ -z "$QNX_ARCHIVE_SHA256" ]; then
+            echo "::error::Native build requires authorized QNX archive URL, encryption password and SHA-256."
+            exit 1
+          fi
+          mkdir -p "$RUNNER_TEMP/f07/sdk" local
+          curl -fsSL --retry 3 -o "$RUNNER_TEMP/f07/local.7z" "$VM_ARCHIVE_URL"
+          printf '%s  %s\n' "$QNX_ARCHIVE_SHA256" "$RUNNER_TEMP/f07/local.7z" | sha256sum -c -
+          7z x -bso0 -bsp0 -p"$RES_7Z_PASSWORD" -o"$RUNNER_TEMP/f07/sdk" "$RUNNER_TEMP/f07/local.7z"
+          rm "$RUNNER_TEMP/f07/local.7z"
+          libs=$(find "$RUNNER_TEMP/f07/sdk" -type d -name hmi-libs | head -n 1)
+          if [ -z "$libs" ]; then echo "::error::Archive missing hmi-libs"; exit 1; fi
+          for dir in QNX650 qnxconfig hmi-libs; do
+            test -d "$(dirname "$libs")/$dir"
+            mv "$(dirname "$libs")/$dir" local/
+          done
+          rm -rf "$RUNNER_TEMP/f07/sdk"
+          # Required by upstream checklist even with no installation. This is NOT a real password.
+          printf 'CI-NO-VEHICLE-INSTALL\n' > local/password.txt
+          curl -fsSL --retry 3 -o "$RUNNER_TEMP/f07/release48.zip" "$RELEASE48_URL"
+          python installer/package_f07_usb.py --prepare-pem local/pem --release-zip "$RUNNER_TEMP/f07/release48.zip"
+      - name: Visual C++ 2010 runtime
+        run: choco install vcredist2010 --no-progress -y
+      - name: Compile branch sources (QNX SDP 6.5)
+        run: |
+          python scripts/build_all.py --version "f07-${GITHUB_RUN_NUMBER}-${GITHUB_SHA::8}"
+      - name: Package fresh build (USB only)
+        run: |
+          shopt -s nullglob
+          builds=(build/qnx-build-*)
+          if [ "${#builds[@]}" -ne 1 ]; then echo "::error::Expected exactly one QNX build directory"; exit 1; fi
+          python installer/package_f07_usb.py --built-dir "${builds[0]}" --release-zip "$RUNNER_TEMP/f07/release48.zip" --version "f07-${GITHUB_RUN_NUMBER}-${GITHUB_SHA::8}+USB-BUILD"
+      - name: Upload USB Python installer
+        uses: actions/upload-artifact@v6
+        with:
+          name: F07-Native-USB-${{ github.run_number }}
+          path: dist-f07/
+          if-no-files-found: error
+          retention-days: 30
+      - name: QNX log on failure
+        if: failure()
+        uses: actions/upload-artifact@v6
+        with:
+          name: F07-QNX-build-log-${{ github.run_number }}
+          path: build/qnx-build-*/build.log
+          if-no-files-found: ignore

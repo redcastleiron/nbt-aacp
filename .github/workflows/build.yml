@@ -17,6 +17,8 @@ name: build
 
 on:
   push:
+    branches-ignore:
+      - f07/test89-usb
     paths:
       - '**'
       - '!docs/**'
